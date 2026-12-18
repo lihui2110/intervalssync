@@ -1,0 +1,221 @@
+name: APK size experiments
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - experiment/apk-size
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apk-size-experiment-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build ${{ matrix.variant }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include:
+          - variant: arm64-modern
+            apk_name: iGPSPORT同步助手-arm64-modern
+            template_arg: ""
+            exclude: ".github"
+            so_mode: stored
+            clean: false
+          - variant: arm64-legacy
+            apk_name: iGPSPORT同步助手-arm64-legacy
+            template_arg: "--template .github/flet-build-template-legacy-0861"
+            exclude: ".github"
+            so_mode: deflated
+            clean: false
+          - variant: arm64-modern-clean
+            apk_name: iGPSPORT同步助手-arm64-modern-clean
+            template_arg: ""
+            exclude: ".venv .git .github .pytest_cache tests docs uv.lock CLAUDE.md CONTRIBUTING.md README.md .env.example .gitignore .python-version"
+            so_mode: stored
+            clean: true
+          - variant: arm64-legacy-clean
+            apk_name: iGPSPORT同步助手-arm64-legacy-clean
+            template_arg: "--template .github/flet-build-template-legacy-0861"
+            exclude: ".venv .git .github .pytest_cache tests docs uv.lock CLAUDE.md CONTRIBUTING.md README.md .env.example .gitignore .python-version"
+            so_mode: deflated
+            clean: true
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      # flet-build-action v1 needs the matching flet-cli pre-installed in the
+      # project environment before its prepare step runs.
+      - name: Set up uv for Flet CLI bootstrap
+        uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          python-version: "3.13"
+
+      - name: Install matching Flet CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv sync --frozen
+          flet_version=$(uv run python -c \
+            'import importlib.metadata as metadata; print(metadata.version("flet"))')
+          flet_python=$(uv run python -c \
+            'import sys; print(sys.executable)')
+          uv pip install --python "${flet_python}" "flet-cli==${flet_version}"
+          uv run flet --version --json
+
+      - name: Build ${{ matrix.variant }}
+        id: build
+        uses: flet-dev/flet-build-action@v1
+        with:
+          target: apk
+          runner-python-version: "3.13"
+          bundled-python-version: "3.13"
+          build-number: ${{ github.run_number }}
+          build-version: "1.0.0"
+          archive-output: false
+          cache: true
+          extra-args: >-
+            --arch arm64-v8a
+            --artifact ${{ matrix.apk_name }}
+            ${{ matrix.template_arg }}
+            --exclude ${{ matrix.exclude }}
+
+      - name: Verify ABI, compression and exclusions
+        shell: bash
+        env:
+          APK_OUTPUT_PATH: ${{ steps.build.outputs.output-path }}
+          EXPECT_CLEAN: ${{ matrix.clean }}
+          EXPECT_SO_MODE: ${{ matrix.so_mode }}
+          VARIANT: ${{ matrix.variant }}
+          APK_NAME: ${{ matrix.apk_name }}
+        run: |
+          set -euo pipefail
+          mapfile -t apks < <(
+            find "${APK_OUTPUT_PATH}" -type f -name '*.apk' -size +0c | sort
+          )
+          if [ "${#apks[@]}" -ne 1 ]; then
+            echo "Expected exactly one APK, found ${#apks[@]}" >&2
+            find "${APK_OUTPUT_PATH}" -maxdepth 4 -type f -printf '%p\n' | sort
+            exit 1
+          fi
+          apk="${apks[0]}"
+          mkdir -p dist audit
+          cp "${apk}" "dist/${APK_NAME}.apk"
+
+          probe_args=(
+            --expect-abi arm64-v8a
+            --expect-so-mode "${EXPECT_SO_MODE}"
+            --expect-no-github
+            --out "audit/${VARIANT}.json"
+          )
+          if [ "${EXPECT_CLEAN}" = "true" ]; then
+            probe_args+=(--expect-clean)
+          fi
+          python3 .github/scripts/apk_probe.py \
+            "dist/${APK_NAME}.apk" "${probe_args[@]}"
+
+          aapt_bin=""
+          for candidate in \
+            /usr/local/lib/android/sdk/build-tools/*/aapt \
+            "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/aapt \
+            "${HOME}"/Android/sdk/build-tools/*/aapt; do
+            if [ -x "${candidate}" ]; then
+              aapt_bin="${candidate}"
+              break
+            fi
+          done
+          if [ -z "${aapt_bin}" ]; then
+            echo "::error::aapt was not found" >&2
+            exit 1
+          fi
+          badging_output="$("${aapt_bin}" dump badging "dist/${APK_NAME}.apk")"
+          grep -qF "package: name='com.lihui2110.intervalssync'" \
+            <<<"${badging_output}"
+          grep -qF "application-label:'iGPSPORT同步助手'" \
+            <<<"${badging_output}"
+          grep -qF "versionName='1.0.0'" <<<"${badging_output}"
+          echo "APK: ${apk}"
+          echo "Size: $(stat -c%s "dist/${APK_NAME}.apk") bytes"
+          echo "SHA256: $(sha256sum "dist/${APK_NAME}.apk" | awk '{print $1}')"
+
+      - name: Upload experiment APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: apk-size-${{ matrix.variant }}
+          path: |
+            dist/*.apk
+            audit/*.json
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish experiment APKs
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built APK artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: apk-size-*
+          path: artifacts
+
+      - name: Stage ASCII release asset names
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          for directory in artifacts/apk-size-*; do
+            variant="${directory##*/apk-size-}"
+            apk="$(find "${directory}" -type f -name '*.apk' -print -quit)"
+            if [ -z "${apk}" ]; then
+              echo "No APK found for ${variant}" >&2
+              exit 1
+            fi
+            cp "${apk}" "release-assets/iGPSPORT-sync-assistant-${variant}.apk"
+            cp "${directory}"/audit/*.json "release-assets/${variant}.json" 2>/dev/null || true
+          done
+          find release-assets -maxdepth 1 -type f -printf '%f (%s bytes)\n' | sort
+
+      - name: Create temporary prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="apk-size-experiment-${GITHUB_RUN_ID}"
+          notes="${RUNNER_TEMP}/release-notes.md"
+          {
+            echo "APK size experiment for commit \`${GITHUB_SHA}\`."
+            echo
+            echo "Variants built with Flet 0.86.1: ARM64 modern, ARM64 legacy,"
+            echo "ARM64 modern + build-junk exclusions, ARM64 legacy + build-junk exclusions."
+            echo
+            echo "These are analysis builds, not an official release."
+            echo
+            echo "| Asset | Size (bytes) |"
+            echo "| --- | ---: |"
+            for apk in release-assets/*.apk; do
+              echo "| \`$(basename "${apk}")\` | $(stat -c%s "${apk}") |"
+            done
+          } > "${notes}"
+
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release upload "${tag}" release-assets/*.apk --clobber
+            gh release edit "${tag}" --notes-file "${notes}"
+          else
+            gh release create "${tag}" release-assets/*.apk \
+              --target "${GITHUB_SHA}" \
+              --title "iGPSPORT同步助手 APK 体积实验 ${GITHUB_RUN_ID}" \
+              --notes-file "${notes}" \
+              --prerelease
+          fi
